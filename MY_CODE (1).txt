@@ -1,0 +1,784 @@
+# 1. Setup and Imports
+
+import numpy as np
+import pandas as pd
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+
+pd.set_option("display.max_columns", None)
+sns.set(context="notebook", style="whitegrid")
+
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score,
+    roc_auc_score, confusion_matrix, RocCurveDisplay, roc_curve
+)
+from sklearn.model_selection import StratifiedKFold, cross_val_score, GridSearchCV
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.pipeline import Pipeline
+from sklearn.utils.class_weight import compute_class_weight
+
+import shap
+import warnings
+warnings.filterwarnings("ignore")
+
+np.random.seed(42)
+
+
+# 2. Data Ingestion and Inspection
+
+# Path provided
+DATA_PATH = "/kaggle/input/heart-disease-data/heart_disease_uci.csv"
+
+# Load
+df = pd.read_csv(DATA_PATH)
+
+print("Shape:", df.shape)
+display(df.head())
+
+print("\nColumns:", df.columns.tolist())
+
+
+# 3. EDA (Overview, Missingness, Target)
+
+# Basic info
+display(df.describe(include="all"))
+
+# Missing values
+print("\nMissing values per column:")
+display(df.isna().sum().sort_values(ascending=False))
+
+# Target distribution (raw 'num' from UCI can be 0..4)
+plt.figure(figsize=(5,4))
+sns.countplot(x="num", data=df)
+plt.title("Target distribution (raw 'num')")
+plt.show()
+
+
+# 4. EDA (Key Distributions & Pairwise Correlations)
+
+# Numeric columns (auto-detect)
+num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+
+# Top numeric dists
+fig, axes = plt.subplots(2, 3, figsize=(14,8))
+axes = axes.ravel()
+numeric_to_plot = [c for c in num_cols if c not in ("id", )][:6]  # up to 6 quick plots
+for ax, col in zip(axes, numeric_to_plot):
+    sns.histplot(df[col], kde=True, ax=ax)
+    ax.set_title(col)
+plt.tight_layout()
+plt.show()
+
+# Correlation (numeric only)
+plt.figure(figsize=(10,6))
+corr = df.select_dtypes(include=[np.number]).corr()
+sns.heatmap(corr, annot=False, cmap="RdBu_r", center=0)
+plt.title("Numeric feature correlation")
+plt.show()
+
+
+# 5. EDA (Categoricals: counts vs. target presence)
+
+# Identify likely categoricals present in your sample
+cat_candidates = ["sex", "dataset", "cp", "restecg", "slope", "thal", "fbs", "exang"]
+cat_cols = [c for c in cat_candidates if c in df.columns]
+
+# Quick count plots for categoricals
+n = len(cat_cols)
+rows = int(np.ceil(n/3))
+fig, axes = plt.subplots(rows, 3, figsize=(14, 4*rows))
+axes = axes.ravel()
+
+for ax, col in zip(axes, cat_cols):
+    sns.countplot(x=col, data=df, ax=ax)
+    ax.set_title(f"{col} counts")
+    ax.tick_params(axis='x', rotation=20)
+
+for ax in axes[n:]:
+    ax.remove()
+plt.tight_layout()
+plt.show()
+
+# Target (binary) view for a few important categoricals
+# We'll convert 'num' to binary (presence) on-the-fly for visualization
+df_tmp = df.copy()
+df_tmp["target_bin"] = (df_tmp["num"] > 0).astype(int)
+
+for col in [c for c in ["sex", "cp", "restecg", "slope", "thal"] if c in df_tmp.columns]:
+    plt.figure(figsize=(6,4))
+    sns.barplot(x=col, y="target_bin", data=df_tmp, estimator=np.mean)
+    plt.title(f"Rate of heart disease by {col} (mean of target_bin)")
+    plt.xticks(rotation=20)
+    plt.ylabel("Proportion with disease")
+    plt.show()
+
+
+# 6. Data Cleaning (Fix text typos, standardize columns)
+
+df_clean = df.copy()
+
+# Standardize common column name mismatch in shared sample:
+# 'thalch' appears but original UCI uses 'thalach'
+if "thalch" in df_clean.columns and "thalach" not in df_clean.columns:
+    df_clean = df_clean.rename(columns={"thalch": "thalach"})
+
+# Normalize text values (strip, lowercase) for known categoricals if they are strings
+for col in ["cp", "restecg", "slope", "thal"]:
+    if col in df_clean.columns and df_clean[col].dtype == object:
+        df_clean[col] = df_clean[col].astype(str).str.strip().str.lower()
+
+# Fix common spelling variant in thal (string-safe)
+if "thal" in df_clean.columns and df_clean["thal"].dtype == object:
+    df_clean["thal"] = df_clean["thal"].replace({
+        "reversable defect": "reversible defect",
+        "fixed defect": "fixed defect",
+        "normal": "normal",
+    })
+
+# Standardize 'sex' values if strings (Male/Female -> male/female)
+if "sex" in df_clean.columns and df_clean["sex"].dtype == object:
+    df_clean["sex"] = df_clean["sex"].astype(str).str.strip().str.lower()
+
+# Convert fbs/exang to true booleans robustly:
+# - If already bool: leave as-is
+# - If object (e.g., "True"/"False" or "true"/"false"): map to bool
+# - If numeric (0/1): convert to bool via != 0
+for col in ["fbs", "exang"]:
+    if col in df_clean.columns:
+        if pd.api.types.is_bool_dtype(df_clean[col]):
+            pass  # already booleans
+        elif pd.api.types.is_object_dtype(df_clean[col]):
+            df_clean[col] = (
+                df_clean[col]
+                .astype(str).str.strip().str.lower()
+                .map({"true": True, "false": False})
+            )
+        elif pd.api.types.is_numeric_dtype(df_clean[col]):
+            df_clean[col] = df_clean[col].astype(float)  # allow NaNs
+            df_clean[col] = df_clean[col].apply(lambda v: (v != 0) if pd.notna(v) else np.nan)
+        # ensure dtype is boolean-with-NaN handled as object; actual imputation happens later
+
+display(df_clean.head())
+
+
+# 7. Define Features, Binary Target, and Preprocessor (per proposal)
+
+# Per proposal: target is binary (presence/absence of heart disease)
+# UCI 'num' is 0..4; convert to 0/1
+df_model = df_clean.copy()
+df_model["target"] = (df_model["num"] > 0).astype(int)
+
+# Drop non-predictive identifiers
+drop_cols = [c for c in ["id", "dataset", "num"] if c in df_model.columns]
+df_model = df_model.drop(columns=drop_cols)
+
+# Separate features/target
+y = df_model["target"]
+X = df_model.drop(columns=["target"])
+
+# Identify column types
+numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+boolean_features = [c for c in X.columns if X[c].dtype == bool]
+categorical_features = [c for c in X.columns if X[c].dtype == object]
+
+# Safety: ensure booleans treated as numeric 0/1 (but impute if missing)
+# We'll keep them in the "numeric/boolean" pipeline together for scaling consistency
+numeric_features = list(sorted(set(numeric_features + boolean_features)))
+
+print("Numeric features:", numeric_features)
+print("Categorical features:", categorical_features)
+
+# Preprocessing pipelines:
+numeric_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler())
+])
+
+categorical_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+])
+
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("num", numeric_transformer, numeric_features),
+        ("cat", categorical_transformer, categorical_features),
+    ],
+    remainder="drop"
+)
+
+
+# 8.Train/Test Split & Transform (Data Ready to Train)
+
+# Split before fitting the preprocessor (to avoid leakage)
+X_train_raw, X_test_raw, y_train, y_test = train_test_split(
+    X, y, test_size=0.20, random_state=42, stratify=y
+)
+
+# Fit on train, transform train & test
+X_train = preprocessor.fit_transform(X_train_raw)
+X_test  = preprocessor.transform(X_test_raw)
+
+print("X_train shape:", X_train.shape)
+print("X_test shape:", X_test.shape)
+print("y_train distribution:", np.bincount(y_train))
+print("y_test distribution:", np.bincount(y_test))
+
+# Keep feature names (for later SHAP/importance plots)
+# OneHotEncoder feature names:
+cat_feature_names = []
+if len(categorical_features) > 0:
+    ohe = preprocessor.named_transformers_["cat"].named_steps["ohe"]
+    ohe_names = ohe.get_feature_names_out(categorical_features).tolist()
+    cat_feature_names = ohe_names
+
+feature_names = list(numeric_features) + cat_feature_names
+print("\nTotal engineered feature count:", len(feature_names))
+# (Optional) preview
+display(pd.DataFrame(X_train, columns=feature_names).head())
+
+
+# 9. Helpers (metrics table, threshold tuning, plots)
+
+def evaluate_at_threshold(y_true, y_proba, threshold=0.5):
+    y_pred = (y_proba >= threshold).astype(int)
+    return {
+        "Accuracy": accuracy_score(y_true, y_pred),
+        "Precision": precision_score(y_true, y_pred, zero_division=0),
+        "Recall": recall_score(y_true, y_pred, zero_division=0),
+        "F1": f1_score(y_true, y_pred, zero_division=0),
+        "ROC-AUC": roc_auc_score(y_true, y_proba),
+        "Threshold": threshold
+    }
+
+def find_optimal_threshold(y_true, y_proba, mode="youden"):
+    fpr, tpr, thr = roc_curve(y_true, y_proba)
+    if mode == "youden":
+        j = tpr - fpr
+        idx = np.argmax(j)
+    elif mode == "f1":
+        # scan thresholds to maximize F1
+        best_f1, idx = -1, 0
+        for i, t in enumerate(thr):
+            f1 = f1_score(y_true, (y_proba >= t).astype(int), zero_division=0)
+            if f1 > best_f1:
+                best_f1, idx = f1, i
+    else:
+        raise ValueError("mode must be 'youden' or 'f1'")
+    return float(thr[idx])
+
+def metrics_dataframe(results_dict):
+    return pd.DataFrame(results_dict).T.sort_values(by="ROC-AUC", ascending=False)
+
+def plot_roc_curves(models, X, y, title="ROC Curves"):
+    plt.figure(figsize=(7,6))
+    for name, est in models.items():
+        y_proba = est.predict_proba(X)[:,1]
+        RocCurveDisplay.from_predictions(y, y_proba, name=name)
+    plt.title(title)
+    plt.show()
+
+
+# 10. Class Weights & XGBoost Setup
+
+# Compute class weights for imbalance (even if mild) — helps LR/SVM/RF
+classes = np.array([0, 1])
+weights = compute_class_weight(class_weight="balanced", classes=classes, y=y_train)
+class_weight_dict = {0: weights[0], 1: weights[1]}
+print("Class weights:", class_weight_dict)
+
+# scale_pos_weight for XGBoost (neg/pos ratio)
+pos = np.sum(y_train == 1)
+neg = np.sum(y_train == 0)
+scale_pos_weight = neg / max(pos, 1)
+print("XGB scale_pos_weight:", round(scale_pos_weight, 3))
+
+# Import XGBoost lazily (installed in Kaggle by default)
+from xgboost import XGBClassifier
+
+
+# 11. Define Base Models & Modest Hyperparameter Tuning (CV on train)
+
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+# 1) Logistic Regression (strong baseline, interpretable)
+lr = LogisticRegression(
+    solver="liblinear",
+    class_weight=class_weight_dict,
+    max_iter=200
+)
+lr_grid = {"C": [0.1, 0.5, 1.0, 2.0]}
+lr_search = GridSearchCV(lr, lr_grid, scoring="roc_auc", cv=cv, n_jobs=-1, refit=True)
+lr_search.fit(X_train, y_train)
+lr_best = lr_search.best_estimator_
+print("LR best params:", lr_search.best_params_, "AUC:", lr_search.best_score_)
+
+# 2) SVC (non-linear margin). Use probability=True for calibrated proba downstream.
+svc = SVC(
+    kernel="rbf",
+    probability=True,
+    class_weight=class_weight_dict
+)
+svc_grid = {"C": [0.5, 1, 2], "gamma": ["scale", 0.1, 0.01]}
+svc_search = GridSearchCV(svc, svc_grid, scoring="roc_auc", cv=cv, n_jobs=-1, refit=True)
+svc_search.fit(X_train, y_train)
+svc_best = svc_search.best_estimator_
+print("SVC best params:", svc_search.best_params_, "AUC:", svc_search.best_score_)
+
+# 3) Random Forest (robust, non-linear)
+rf = RandomForestClassifier(
+    n_estimators=500,
+    max_depth=None,
+    random_state=42,
+    class_weight=class_weight_dict
+)
+rf_grid = {"max_depth": [None, 4, 6, 8], "max_features": ["sqrt", 0.5, 0.8]}
+rf_search = GridSearchCV(rf, rf_grid, scoring="roc_auc", cv=cv, n_jobs=-1, refit=True)
+rf_search.fit(X_train, y_train)
+rf_best = rf_search.best_estimator_
+print("RF best params:", rf_search.best_params_, "AUC:", rf_search.best_score_)
+
+# 4) XGBoost (tree boosting, typically strong on tabular)
+xgb = XGBClassifier(
+    n_estimators=600,
+    max_depth=3,
+    learning_rate=0.05,
+    subsample=0.9,
+    colsample_bytree=0.9,
+    reg_lambda=1.0,
+    random_state=42,
+    objective="binary:logistic",
+    eval_metric="auc",
+    scale_pos_weight=scale_pos_weight,
+    tree_method="hist"
+)
+xgb_grid = {"max_depth": [3, 4], "learning_rate": [0.05, 0.1], "subsample": [0.8, 0.9]}
+xgb_search = GridSearchCV(xgb, xgb_grid, scoring="roc_auc", cv=cv, n_jobs=-1, refit=True)
+xgb_search.fit(X_train, y_train)
+xgb_best = xgb_search.best_estimator_
+print("XGB best params:", xgb_search.best_params_, "AUC:", xgb_search.best_score_)
+
+
+# 12. Novelty: Calibrate Base Models, Compute AUC Weights, Build AUC-Weighted Soft-Voting Ensemble
+
+# Calibrate probability outputs (Platt scaling) for better probability quality
+# We calibrate on CV folds within the training set to avoid leakage.
+def calibrate(estimator, X, y, method="sigmoid"):
+    # n_splits=5 internal CV for calibration
+    return CalibratedClassifierCV(estimator, cv=5, method=method).fit(X, y)
+
+lr_cal  = calibrate(lr_best,  X_train, y_train, method="sigmoid")
+svc_cal = calibrate(svc_best, X_train, y_train, method="sigmoid")
+rf_cal  = calibrate(rf_best,  X_train, y_train, method="sigmoid")
+xgb_cal = calibrate(xgb_best, X_train, y_train, method="sigmoid")
+
+# Cross-validated AUCs for weights
+def cv_auc(estimator, X, y, cv):
+    return cross_val_score(estimator, X, y, scoring="roc_auc", cv=cv, n_jobs=-1).mean()
+
+weights = {}
+for name, est in {
+    "LR": lr_cal, "SVC": svc_cal, "RF": rf_cal, "XGB": xgb_cal
+}.items():
+    auc = cv_auc(est, X_train, y_train, cv)
+    weights[name] = auc
+
+# Normalize weights to sum to 1 (optional—but good for interpretability)
+total = sum(weights.values())
+weights = {k: v/total for k, v in weights.items()}
+weights
+
+
+# 13. Build the Ensemble & Optimize Threshold on Training (CV)
+
+# Cell 14 — Build the Ensemble & Optimize Threshold on Training (CV) — FIXED INDEXING
+y_train_np = np.asarray(y_train)  # ensure positional indexing matches X_train
+
+# Weighted soft voting via manual proba combination for maximal flexibility
+base_models = {"LR": lr_cal, "SVC": svc_cal, "RF": rf_cal, "XGB": xgb_cal}
+
+# Out-of-fold style CV to pick a decision threshold for the ensemble
+oof_pred = np.zeros_like(y_train_np, dtype=float)
+oof_true = y_train_np.copy()
+
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+for train_idx, valid_idx in skf.split(X_train, y_train_np):
+    X_tr, X_val = X_train[train_idx], X_train[valid_idx]
+    y_tr, y_val = y_train_np[train_idx], y_train_np[valid_idx]
+
+    # Refit calibrated models on each fold (lightweight since they’re already tuned)
+    lr_c  = calibrate(lr_best,  X_tr, y_tr)
+    svc_c = calibrate(svc_best, X_tr, y_tr)
+    rf_c  = calibrate(rf_best,  X_tr, y_tr)
+    xgb_c = calibrate(xgb_best, X_tr, y_tr)
+
+    # Weighted proba for validation fold
+    proba = (
+        weights["LR"]  * lr_c.predict_proba(X_val)[:, 1] +
+        weights["SVC"] * svc_c.predict_proba(X_val)[:, 1] +
+        weights["RF"]  * rf_c.predict_proba(X_val)[:, 1] +
+        weights["XGB"] * xgb_c.predict_proba(X_val)[:, 1]
+    )
+    oof_pred[valid_idx] = proba
+
+# Choose threshold by Youden (J) AND also compute F1-optimal
+thr_youden = find_optimal_threshold(oof_true, oof_pred, mode="youden")
+thr_f1     = find_optimal_threshold(oof_true, oof_pred, mode="f1")
+thr_final  = thr_youden  # pick Youden by default; switch to thr_f1 if clinically preferred
+
+print(f"Chosen ensemble threshold (Youden): {thr_youden:.3f} | F1-optimal: {thr_f1:.3f}")
+print("CV (train) performance at chosen threshold:", evaluate_at_threshold(oof_true, oof_pred, thr_final))
+
+
+# 14. Fit Final Ensemble on Full Train & Evaluate on Test
+
+# Final calibrated models on full train
+lr_final  = calibrate(lr_best,  X_train, y_train)
+svc_final = calibrate(svc_best, X_train, y_train)
+rf_final  = calibrate(rf_best,  X_train, y_train)
+xgb_final = calibrate(xgb_best, X_train, y_train)
+
+# Weighted soft-vote on test
+test_proba = (
+    weights["LR"]  * lr_final.predict_proba(X_test)[:,1] +
+    weights["SVC"] * svc_final.predict_proba(X_test)[:,1] +
+    weights["RF"]  * rf_final.predict_proba(X_test)[:,1] +
+    weights["XGB"] * xgb_final.predict_proba(X_test)[:,1]
+)
+
+results = {
+    "AUC-Weighted Ensemble": evaluate_at_threshold(y_test, test_proba, threshold=thr_final)
+}
+
+# Also evaluate tuned single models for comparison
+single_models = {
+    "LR (cal)": lr_final,
+    "SVC (cal)": svc_final,
+    "RF (cal)": rf_final,
+    "XGB (cal)": xgb_final
+}
+for name, est in single_models.items():
+    proba = est.predict_proba(X_test)[:,1]
+    results[name] = evaluate_at_threshold(y_test, proba, threshold=thr_final)
+
+metrics_df = metrics_dataframe(results)
+display(metrics_df)
+
+# Confusion matrix of the ensemble
+y_pred_ens = (test_proba >= thr_final).astype(int)
+cm = confusion_matrix(y_test, y_pred_ens)
+plt.figure(figsize=(4,3))
+sns.heatmap(cm, annot=True, fmt="d", cmap="Blues")
+plt.title("Ensemble Confusion Matrix (test)")
+plt.xlabel("Predicted"); plt.ylabel("True")
+plt.show()
+
+# ROC curves
+plot_roc_curves({"Ensemble": type("E", (), {"predict_proba": lambda self, X: test_proba.reshape(-1,1).repeat(2, axis=1)})()}, X_test, y_test, title="Ensemble ROC (test)")
+
+# Also overlay single model ROCs
+plt.figure(figsize=(7,6))
+for name, est in single_models.items():
+    RocCurveDisplay.from_predictions(y_test, est.predict_proba(X_test)[:,1], name=name)
+RocCurveDisplay.from_predictions(y_test, test_proba, name="AUC-Weighted Ensemble")
+plt.title("ROC Curves (test)")
+plt.show()
+
+
+# 15. SHAP for AUC-Weighted Ensemble (model-agnostic) & save artifacts
+
+import shap
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# 1) Define a model function that returns ensemble probabilities
+def ensemble_proba(X_array):
+    # Ensure 2D np.array
+    X_array = np.asarray(X_array)
+    # Each calibrated model gives proba for positive class
+    p_lr  = lr_final.predict_proba(X_array)[:, 1]
+    p_svc = svc_final.predict_proba(X_array)[:, 1]
+    p_rf  = rf_final.predict_proba(X_array)[:, 1]
+    p_xgb = xgb_final.predict_proba(X_array)[:, 1]
+    # Weighted soft vote
+    p = (weights["LR"] * p_lr +
+         weights["SVC"] * p_svc +
+         weights["RF"] * p_rf +
+         weights["XGB"] * p_xgb)
+    return p
+
+# 2) Prepare dataframes
+try:
+    X_test_df = pd.DataFrame(X_test, columns=feature_names)
+except Exception:
+    X_test_df = pd.DataFrame(X_test)
+
+# Use a small background for KernelExplainer (computationally heavy)
+bg_size = min(100, X_train.shape[0])
+explain_size = min(100, X_test_df.shape[0])
+
+rng = np.random.default_rng(42)
+bg_idx = rng.choice(X_train.shape[0], size=bg_size, replace=False)
+ex_idx = rng.choice(X_test_df.shape[0], size=explain_size, replace=False)
+
+background = X_train[bg_idx]
+X_explain = X_test_df.iloc[ex_idx]
+
+# 3) KernelExplainer (model-agnostic) on the ensemble
+explainer_ens = shap.KernelExplainer(ensemble_proba, background)
+# nsamples controls runtime; 'auto' balances speed/accuracy
+shap_values_ens = explainer_ens.shap_values(X_explain.values, nsamples="auto")
+
+# 4) Save summary plots
+plt.figure()
+shap.summary_plot(shap_values_ens, X_explain, plot_type="bar", show=False)
+plt.tight_layout()
+ens_bar_path = "/kaggle/working/shap_summary_bar_ensemble.png"
+plt.savefig(ens_bar_path, dpi=200, bbox_inches="tight")
+plt.close()
+
+plt.figure()
+shap.summary_plot(shap_values_ens, X_explain, show=False)
+plt.tight_layout()
+ens_swarm_path = "/kaggle/working/shap_summary_beeswarm_ensemble.png"
+plt.savefig(ens_swarm_path, dpi=200, bbox_inches="tight")
+plt.close()
+
+# 5) Export ensemble mean |SHAP|
+mean_abs_ens = np.abs(shap_values_ens).mean(axis=0)
+feat_imp_ens = pd.DataFrame({"feature": X_explain.columns, "mean_abs_shap": mean_abs_ens})
+feat_imp_ens = feat_imp_ens.sort_values("mean_abs_shap", ascending=False)
+ens_csv_path = "/kaggle/working/shap_feature_importance_ensemble.csv"
+feat_imp_ens.to_csv(ens_csv_path, index=False)
+
+print("Saved:")
+print(" -", ens_bar_path)
+print(" -", ens_swarm_path)
+print(" -", ens_csv_path)
+feat_imp_ens.head(10)
+
+
+# 16. fairness test of our final (calibrated, AUC-weighted ensemble) on the Heart Failure Prediction dataset
+
+# === Fairness Test on Heart Failure Prediction Dataset (Single Cell) ===
+import numpy as np
+import pandas as pd
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score, roc_auc_score,
+    confusion_matrix, roc_curve
+)
+import warnings, os
+warnings.filterwarnings("ignore")
+
+# sanity checks for required objects from earlier steps
+required = ["preprocessor", "lr_final", "svc_final", "rf_final", "xgb_final", "weights"]
+missing = [r for r in required if r not in globals()]
+if missing:
+    raise RuntimeError(f"Missing in environment: {missing}. Please run your training cells first.")
+
+# optional threshold from earlier; fall back to 0.5 if not present
+threshold = globals().get("thr_final", 0.5)
+
+# 1) Load Heart Failure Prediction dataset
+path_hf = "/kaggle/input/heart-failure-prediction/heart.csv"
+hf = pd.read_csv(path_hf)
+
+# 2) Map HF columns to our model's schema (names & categories)
+rename_map = {
+    "Age":"age",
+    "Sex":"sex",
+    "ChestPainType":"cp",
+    "RestingBP":"trestbps",
+    "Cholesterol":"chol",
+    "FastingBS":"fbs",
+    "RestingECG":"restecg",
+    "MaxHR":"thalach",
+    "ExerciseAngina":"exang",
+    "Oldpeak":"oldpeak",
+    "ST_Slope":"slope",
+    "HeartDisease":"target"  # HF dataset uses 'HeartDisease' as target
+}
+df = hf.rename(columns=rename_map).copy()
+
+# Normalize text/categorical values to match our training pipeline expectations
+# sex: 'M'/'F' -> 'male'/'female'
+if "sex" in df.columns:
+    df["sex"] = df["sex"].astype(str).str.strip().str.lower().map({"m":"male","f":"female"}).fillna(df["sex"])
+
+# cp: TA, ATA, NAP, ASY -> typical angina, atypical angina, non-anginal, asymptomatic
+cp_map = {"ta":"typical angina","ata":"atypical angina","nap":"non-anginal","asy":"asymptomatic"}
+if "cp" in df.columns:
+    df["cp"] = df["cp"].astype(str).str.strip().str.lower().map(cp_map).fillna(df["cp"])
+
+# restecg: Normal, ST, LVH -> normal, st-t abnormality, lv hypertrophy
+recg_map = {"normal":"normal","st":"st-t abnormality","lvh":"lv hypertrophy"}
+if "restecg" in df.columns:
+    df["restecg"] = df["restecg"].astype(str).str.strip().str.lower().map(recg_map).fillna(df["restecg"])
+
+# exang: Y/N -> True/False (boolean)
+if "exang" in df.columns:
+    df["exang"] = df["exang"].astype(str).str.strip().str.upper().map({"Y":True,"N":False})
+
+# fbs: 1/0 -> True/False
+if "fbs" in df.columns:
+    # if dtype already numeric, map to bool; keep NaN if any
+    df["fbs"] = df["fbs"].apply(lambda v: (float(v) == 1.0) if pd.notna(v) else np.nan)
+
+# slope: Up/Flat/Down -> upsloping/flat/downsloping
+sl_map = {"up":"upsloping","flat":"flat","down":"downsloping"}
+if "slope" in df.columns:
+    df["slope"] = df["slope"].astype(str).str.strip().str.lower().map(sl_map).fillna(df["slope"])
+
+# Add placeholders for columns our preprocessor expects but HF dataset lacks
+# Try to read what columns the preprocessor was fit on:
+try:
+    num_cols_expected = list(preprocessor.transformers_[0][2])
+    cat_cols_expected = list(preprocessor.transformers_[1][2])
+except Exception:
+    raise RuntimeError("Could not infer expected columns from `preprocessor`. Ensure it is the same object used in training.")
+
+expected_cols = list(num_cols_expected) + list(cat_cols_expected)
+
+# build a frame with all expected columns; fill missing with NaN
+df_align = df.copy()
+for col in expected_cols:
+    if col not in df_align.columns:
+        df_align[col] = np.nan
+
+# order columns to match preprocessor expectation
+df_align = df_align[expected_cols]
+
+# keep a copy of sensitive attributes for fairness slicing
+sensitive = pd.DataFrame({
+    "sex": df.get("sex", pd.Series(index=df.index, dtype=object)),
+    "age": df.get("age", pd.Series(index=df.index, dtype=float))
+})
+
+# 3) Transform using the existing preprocessor (NO refit!)
+X_hf = preprocessor.transform(df_align)
+
+# Target for HF dataset (if present)
+y_hf = None
+if "target" in df.columns:
+    y_hf = df["target"].astype(int).values
+
+# 4) Ensemble predict_proba (using our calibrated, AUC-weighted ensemble)
+def ensemble_proba(X_array):
+    X_array = np.asarray(X_array)
+    p_lr  = lr_final.predict_proba(X_array)[:,1]
+    p_svc = svc_final.predict_proba(X_array)[:,1]
+    p_rf  = rf_final.predict_proba(X_array)[:,1]
+    p_xgb = xgb_final.predict_proba(X_array)[:,1]
+    return (weights["LR"] * p_lr +
+            weights["SVC"] * p_svc +
+            weights["RF"]  * p_rf  +
+            weights["XGB"] * p_xgb)
+
+p_hat = ensemble_proba(X_hf)
+y_pred = (p_hat >= threshold).astype(int)
+
+# 5) Overall metrics (if ground truth available)
+def eval_dict(y_true, y_score, thr):
+    y_pred = (y_score >= thr).astype(int)
+    out = {
+        "Accuracy": accuracy_score(y_true, y_pred),
+        "Precision": precision_score(y_true, y_pred, zero_division=0),
+        "Recall": recall_score(y_true, y_pred, zero_division=0),
+        "F1": f1_score(y_true, y_pred, zero_division=0),
+        "ROC-AUC": roc_auc_score(y_true, y_score),
+        "Threshold": thr
+    }
+    # FPR/TPR for fairness (confusion-based)
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+    out["TPR"] = tp / (tp + fn) if (tp + fn) else 0.0  # recall
+    out["FPR"] = fp / (fp + tn) if (fp + tn) else 0.0
+    out["Support"] = len(y_true)
+    out["Prevalence"] = y_true.mean()
+    out["Positive Rate (Pred)"] = y_pred.mean()
+    return out
+
+if y_hf is not None:
+    overall = eval_dict(y_hf, p_hat, threshold)
+    print("=== Overall Performance on Heart Failure Prediction Dataset ===")
+    print(pd.DataFrame([overall]).round(4))
+else:
+    print("Ground truth 'HeartDisease' not found; reporting prediction rates only.")
+    print(pd.Series({
+        "Samples": len(p_hat),
+        "Predicted Positive Rate": y_pred.mean(),
+        "Threshold": threshold
+    }))
+
+# 6) Group Fairness: by Sex and Age bands
+def group_metrics(y_true, y_score, thr, group_series, group_name):
+    rows = []
+    for g, idx in group_series.dropna().reset_index().groupby(group_series.name):
+        # g is group label value (e.g., 'male'/'female' or band), idx is a frame with original indices
+        mask = (group_series == g).values
+        if mask.sum() < 10:  # skip tiny groups
+            continue
+        y_g, s_g = y_true[mask], y_score[mask]
+        rows.append({"group": g, **eval_dict(y_g, s_g, thr)})
+    dfm = pd.DataFrame(rows).sort_values("group").reset_index(drop=True)
+    # Fairness diffs: vs. best group (max TPR) or vs. reference group if desired
+    if not dfm.empty:
+        # demographic parity difference: max difference in predicted positive rate across groups
+        dpd = dfm["Positive Rate (Pred)"].max() - dfm["Positive Rate (Pred)"].min()
+        # equal opportunity difference: max difference in TPR across groups
+        eod = dfm["TPR"].max() - dfm["TPR"].min()
+        # average odds difference: mean of (TPR diff + FPR diff) vs. best (we compute range as summary)
+        aod = 0.5 * ((dfm["TPR"].max() - dfm["TPR"].min()) + (dfm["FPR"].max() - dfm["FPR"].min()))
+    else:
+        dpd = eod = aod = np.nan
+    return dfm, {"Demographic Parity Diff": dpd, "Equal Opportunity Diff": eod, "Average Odds Diff": aod}
+
+if y_hf is not None:
+    # Sex groups (normalized earlier to 'male'/'female')
+    sex_series = sensitive["sex"].astype(str).str.lower()
+    sex_tbl, sex_fair = group_metrics(y_hf, p_hat, threshold, sex_series, "sex")
+    print("\n=== Fairness by Sex ===")
+    print(sex_tbl.round(4))
+    print("Summary:", pd.Series(sex_fair).round(4).to_dict())
+
+    # Age bands (choose clinically meaningful bands)
+    ages = sensitive["age"].astype(float)
+    age_band = pd.cut(ages, bins=[-np.inf, 44, 59, np.inf], labels=["<=44", "45-59", ">=60"])
+    age_tbl, age_fair = group_metrics(y_hf, p_hat, threshold, age_band, "age_band")
+    print("\n=== Fairness by Age Band (<=44, 45-59, >=60) ===")
+    print(age_tbl.round(4))
+    print("Summary:", pd.Series(age_fair).round(4).to_dict())
+
+    # Optional: Chest pain type
+    if "cp" in df.columns:
+        cp_tbl, cp_fair = group_metrics(y_hf, p_hat, threshold, df["cp"].astype(str), "cp")
+        print("\n=== Fairness by Chest Pain Type ===")
+        print(cp_tbl.round(4))
+        print("Summary:", pd.Series(cp_fair).round(4).to_dict())
+
+# 7) Save CSV outputs for your report
+out_dir = "/kaggle/working"
+os.makedirs(out_dir, exist_ok=True)
+if y_hf is not None:
+    pd.DataFrame([overall]).to_csv(os.path.join(out_dir, "fairness_overall_hf.csv"), index=False)
+    if not sex_tbl.empty:
+        sex_tbl.to_csv(os.path.join(out_dir, "fairness_by_sex_hf.csv"), index=False)
+        pd.Series(sex_fair).to_csv(os.path.join(out_dir, "fairness_by_sex_summary_hf.csv"))
+    if not age_tbl.empty:
+        age_tbl.to_csv(os.path.join(out_dir, "fairness_by_ageband_hf.csv"), index=False)
+        pd.Series(age_fair).to_csv(os.path.join(out_dir, "fairness_by_ageband_summary_hf.csv"))
+    if "cp" in df.columns and not pd.DataFrame(cp_tbl).empty:
+        cp_tbl.to_csv(os.path.join(out_dir, "fairness_by_cp_hf.csv"), index=False)
+        pd.Series(cp_fair).to_csv(os.path.join(out_dir, "fairness_by_cp_summary_hf.csv"))
+
+print("\nSaved CSVs (if ground truth present) to /kaggle/working/")
